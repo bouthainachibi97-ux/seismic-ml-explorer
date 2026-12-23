@@ -1,4 +1,5 @@
-from io import BytesIO
+
+     from io import BytesIO
 from pathlib import Path
 import tempfile
 
@@ -227,6 +228,81 @@ def detect_with_uncertainty(
     return out, importance
 
 
+def save_overview_figure(
+    data: np.ndarray,
+    df: pd.DataFrame,
+    importance: dict[str, float],
+    source_label: str = "Synthetic",
+    out_path: str = "overview.png",
+) -> bytes:
+    """Render a clean 2x2 benchmark figure and return PNG bytes."""
+    anomalies = df[df["anomaly_label"] == -1]
+    sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
+    attr_label = "Mean |SHAP|" if HAS_SHAP else "Attribution Weight"
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+    fig.suptitle(
+        f"{source_label} 2D SEG-Y Benchmark: Anomaly Detection, Attribution & Uncertainty",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    lim = max(float(np.std(data) * 2), 1e-6)
+
+    im0 = axes[0, 0].imshow(data, cmap="seismic", aspect="auto", vmin=-lim, vmax=lim)
+    axes[0, 0].set_title(f"Raw Seismic Section ({source_label})")
+    axes[0, 0].set_xlabel("Trace Index")
+    axes[0, 0].set_ylabel("Sample Index")
+    plt.colorbar(im0, ax=axes[0, 0], label="Amplitude")
+
+    axes[0, 1].imshow(data, cmap="gray", aspect="auto", alpha=0.85)
+    if not anomalies.empty:
+        sc1 = axes[0, 1].scatter(
+            anomalies["trace_idx"],
+            anomalies["sample_idx"],
+            c=anomalies["anomaly_score"],
+            cmap="hot",
+            s=16,
+            alpha=0.9,
+        )
+        plt.colorbar(sc1, ax=axes[0, 1], label="Mean Anomaly Score")
+    axes[0, 1].set_title("Ensemble Isolation Forest Anomalies")
+    axes[0, 1].set_xlabel("Trace Index")
+    axes[0, 1].set_ylabel("Sample Index")
+
+    axes[1, 0].barh(list(sorted_imp.keys()), list(sorted_imp.values()), color="#1f77b4")
+    axes[1, 0].set_title(f"Feature Importance ({attr_label})")
+    axes[1, 0].set_xlabel(attr_label)
+
+    axes[1, 1].imshow(data, cmap="gray", aspect="auto", alpha=0.75)
+    sc2 = axes[1, 1].scatter(
+        df["trace_idx"],
+        df["sample_idx"],
+        c=df["uncertainty_std"],
+        cmap="viridis",
+        s=12,
+        alpha=0.85,
+    )
+    axes[1, 1].set_title("Epistemic Spread (Ensemble Score Std)")
+    axes[1, 1].set_xlabel("Trace Index")
+    axes[1, 1].set_ylabel("Sample Index")
+    plt.colorbar(sc2, ax=axes[1, 1], label="Score Std")
+
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    png_bytes = buf.getvalue()
+
+    try:
+        Path(out_path).write_bytes(png_bytes)
+    except OSError:
+        pass
+
+    return png_bytes
+
+
 with st.sidebar:
     st.header("1. Data Source")
     source_mode = st.radio(
@@ -251,6 +327,7 @@ with st.sidebar:
 if run_btn:
     try:
         if source_mode == "Synthetic Demo":
+            source_label = "Synthetic"
             data = generate_synthetic_seismic(
                 n_traces=n_traces,
                 n_samples=n_samples,
@@ -268,6 +345,7 @@ if run_btn:
             if uploaded is None:
                 st.warning("Upload a .sgy or .segy file first.")
                 st.stop()
+            source_label = "Uploaded SEG-Y"
             suffix = Path(uploaded.name).suffix or ".sgy"
             data = load_segy_bytes(uploaded.getvalue(), suffix=suffix)
 
@@ -277,6 +355,13 @@ if run_btn:
             contamination=contamination,
             n_members=n_members,
             subsample_frac=subsample_frac,
+        )
+        overview_png = save_overview_figure(
+            data=data,
+            df=df,
+            importance=importance,
+            source_label=source_label,
+            out_path="overview.png",
         )
     except Exception as exc:
         st.error(f"Analysis failed: {exc}")
@@ -305,58 +390,21 @@ if run_btn:
         axes[0].set_ylabel("Sample Index")
 
         axes[1].imshow(data, cmap="gray", aspect="auto", alpha=0.85)
-        sc = axes[1].scatter(
-            anomalies["trace_idx"],
-            anomalies["sample_idx"],
-            c=anomalies["anomaly_score"],
-            cmap="hot",
-            s=14,
-            alpha=0.9,
-        )
+        if not anomalies.empty:
+            sc = axes[1].scatter(
+                anomalies["trace_idx"],
+                anomalies["sample_idx"],
+                c=anomalies["anomaly_score"],
+                cmap="hot",
+                s=14,
+                alpha=0.9,
+            )
+            plt.colorbar(sc, ax=axes[1], label="Mean Anomaly Score")
         axes[1].set_title("Ensemble Isolation Forest Anomalies")
         axes[1].set_xlabel("Trace Index")
-        plt.colorbar(sc, ax=axes[1], label="Mean Anomaly Score")
         plt.tight_layout()
         st.pyplot(fig)
         plt.close(fig)
 
     with col_r:
-        sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
-        fig_s, ax = plt.subplots(figsize=(5, 4.5))
-        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()))
-        ax.set_xlabel("SHAP / Attribution Weight")
-        ax.set_title("Feature Importance")
-        plt.tight_layout()
-        st.pyplot(fig_s)
-        plt.close(fig_s)
-
-    st.subheader("Uncertainty Spread (Ensemble Score Std)")
-    fig_u, ax_u = plt.subplots(figsize=(12, 4))
-    ax_u.imshow(data, cmap="gray", aspect="auto", alpha=0.75)
-    sc_u = ax_u.scatter(
-        df["trace_idx"],
-        df["sample_idx"],
-        c=df["uncertainty_std"],
-        cmap="viridis",
-        s=10,
-        alpha=0.85,
-    )
-    ax_u.set_title("Epistemic Spread / Uncertainty (Ensemble Score Std)")
-    ax_u.set_xlabel("Trace Index")
-    ax_u.set_ylabel("Sample Index")
-    plt.colorbar(sc_u, ax=ax_u, label="Score Std")
-    plt.tight_layout()
-    st.pyplot(fig_u)
-    plt.close(fig_u)
-
-    with st.expander("Top Prioritized Anomalies"):
-        st.dataframe(anomalies.head(50), use_container_width=True)
-
-    st.download_button(
-        "Download Anomalies (CSV)",
-        data=anomalies.to_csv(index=False).encode("utf-8"),
-        file_name="detected_seismic_anomalies.csv",
-        mime="text/csv",
-    )
-else:
-    st.info("Configure parameters in the sidebar and click **Run Analysis**.")
+        sorted
