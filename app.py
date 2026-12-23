@@ -250,4 +250,113 @@ with st.sidebar:
 
 if run_btn:
     try:
-        if
+        if source_mode == "Synthetic Demo":
+            data = generate_synthetic_seismic(
+                n_traces=n_traces,
+                n_samples=n_samples,
+                f0=f0,
+            )
+            segy_bytes = build_synthetic_segy_bytes(data)
+            if segy_bytes:
+                st.download_button(
+                    "Download Synthetic SEG-Y",
+                    data=BytesIO(segy_bytes),
+                    file_name="synthetic_survey.sgy",
+                    mime="application/octet-stream",
+                )
+        else:
+            if uploaded is None:
+                st.warning("Upload a .sgy or .segy file first.")
+                st.stop()
+            suffix = Path(uploaded.name).suffix or ".sgy"
+            data = load_segy_bytes(uploaded.getvalue(), suffix=suffix)
+
+        df = extract_features(data, window_size=window_size)
+        df, importance = detect_with_uncertainty(
+            df,
+            contamination=contamination,
+            n_members=n_members,
+            subsample_frac=subsample_frac,
+        )
+    except Exception as exc:
+        st.error(f"Analysis failed: {exc}")
+        st.stop()
+
+    anomalies = df[df["anomaly_label"] == -1].sort_values(
+        "priority_score", ascending=False
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Grid Shape", f"{data.shape[0]} x {data.shape[1]}")
+    c2.metric("Detected Anomalies", f"{len(anomalies):,}")
+    c3.metric("Mean Uncertainty (std)", f"{df['uncertainty_std'].mean():.4f}")
+    c4.metric(
+        "High-Consensus Anomalies",
+        f"{int((df['consensus_ratio'] >= 0.75).sum()):,}",
+    )
+
+    col_l, col_r = st.columns([2, 1])
+    with col_l:
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+        lim = max(float(np.std(data) * 2), 1e-6)
+        axes[0].imshow(data, cmap="seismic", aspect="auto", vmin=-lim, vmax=lim)
+        axes[0].set_title("Raw Seismic Section")
+        axes[0].set_xlabel("Trace Index")
+        axes[0].set_ylabel("Sample Index")
+
+        axes[1].imshow(data, cmap="gray", aspect="auto", alpha=0.85)
+        sc = axes[1].scatter(
+            anomalies["trace_idx"],
+            anomalies["sample_idx"],
+            c=anomalies["anomaly_score"],
+            cmap="hot",
+            s=14,
+            alpha=0.9,
+        )
+        axes[1].set_title("Ensemble Isolation Forest Anomalies")
+        axes[1].set_xlabel("Trace Index")
+        plt.colorbar(sc, ax=axes[1], label="Mean Anomaly Score")
+        plt.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with col_r:
+        sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
+        fig_s, ax = plt.subplots(figsize=(5, 4.5))
+        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()))
+        ax.set_xlabel("SHAP / Attribution Weight")
+        ax.set_title("Feature Importance")
+        plt.tight_layout()
+        st.pyplot(fig_s)
+        plt.close(fig_s)
+
+    st.subheader("Uncertainty Spread (Ensemble Score Std)")
+    fig_u, ax_u = plt.subplots(figsize=(12, 4))
+    ax_u.imshow(data, cmap="gray", aspect="auto", alpha=0.75)
+    sc_u = ax_u.scatter(
+        df["trace_idx"],
+        df["sample_idx"],
+        c=df["uncertainty_std"],
+        cmap="viridis",
+        s=10,
+        alpha=0.85,
+    )
+    ax_u.set_title("Epistemic Spread / Uncertainty (Ensemble Score Std)")
+    ax_u.set_xlabel("Trace Index")
+    ax_u.set_ylabel("Sample Index")
+    plt.colorbar(sc_u, ax=ax_u, label="Score Std")
+    plt.tight_layout()
+    st.pyplot(fig_u)
+    plt.close(fig_u)
+
+    with st.expander("Top Prioritized Anomalies"):
+        st.dataframe(anomalies.head(50), use_container_width=True)
+
+    st.download_button(
+        "Download Anomalies (CSV)",
+        data=anomalies.to_csv(index=False).encode("utf-8"),
+        file_name="detected_seismic_anomalies.csv",
+        mime="text/csv",
+    )
+else:
+    st.info("Configure parameters in the sidebar and click **Run Analysis**.")
