@@ -1,4 +1,4 @@
- from io import BytesIO
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import matplotlib.pyplot as plt
