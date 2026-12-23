@@ -405,4 +405,51 @@ if run_btn:
         plt.close(fig)
 
     with col_r:
-        sorted
+        sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
+        fig_s, ax = plt.subplots(figsize=(5, 4.5))
+        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()))
+        ax.set_xlabel("SHAP / Attribution Weight")
+        ax.set_title("Feature Importance")
+        plt.tight_layout()
+        st.pyplot(fig_s)
+        plt.close(fig_s)
+
+    st.subheader("Uncertainty Spread (Ensemble Score Std)")
+    fig_u, ax_u = plt.subplots(figsize=(12, 4))
+    ax_u.imshow(data, cmap="gray", aspect="auto", alpha=0.75)
+    sc_u = ax_u.scatter(
+        df["trace_idx"],
+        df["sample_idx"],
+        c=df["uncertainty_std"],
+        cmap="viridis",
+        s=10,
+        alpha=0.85,
+    )
+    ax_u.set_title("Epistemic Spread / Uncertainty (Ensemble Score Std)")
+    ax_u.set_xlabel("Trace Index")
+    ax_u.set_ylabel("Sample Index")
+    plt.colorbar(sc_u, ax=ax_u, label="Score Std")
+    plt.tight_layout()
+    st.pyplot(fig_u)
+    plt.close(fig_u)
+
+    with st.expander("Top Prioritized Anomalies"):
+        st.dataframe(anomalies.head(50), use_container_width=True)
+
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        "Download Clean Overview PNG",
+        data=overview_png,
+        file_name="overview.png",
+        mime="image/png",
+        use_container_width=True,
+    )
+    d2.download_button(
+        "Download Anomalies (CSV)",
+        data=anomalies.to_csv(index=False).encode("utf-8"),
+        file_name="detected_seismic_anomalies.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+else:
+    st.info("Configure parameters in the sidebar and click **Run Analysis**.")
