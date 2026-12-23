@@ -33,12 +33,14 @@ FEATURE_COLS = [
 ]
 
 st.set_page_config(
-    page_title="Seismic Anomaly Explorer (Single-File)",
+    page_title="Seismic Anomaly Explorer (Uncertainty + SHAP)",
     layout="wide",
 )
 
-st.title("Seismic Anomaly Detection & Explainable ML")
-st.caption("Standalone app.py: synthetic/SEG-Y input, Isolation Forest, and SHAP.")
+st.title("Seismic Anomaly Detection, Uncertainty & Explainable ML")
+st.caption(
+    "Standalone app.py: synthetic/SEG-Y input, Ensemble Isolation Forest uncertainty, and SHAP."
+)
 
 
 def ricker_wavelet(f0: float, dt: float, length: float = 0.128) -> np.ndarray:
@@ -153,38 +155,76 @@ def extract_features(data: np.ndarray, window_size: int = 15, step: int = 5) -> 
     return pd.DataFrame(rows)
 
 
-def detect_and_explain(df: pd.DataFrame, contamination: float = 0.05):
+def detect_with_uncertainty(
+    df: pd.DataFrame,
+    contamination: float = 0.05,
+    n_members: int = 8,
+    subsample_frac: float = 0.85,
+):
+    """Ensemble bootstrap Isolation Forest for anomaly scores and uncertainty spread."""
     X = df[FEATURE_COLS].values
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
 
-    model = IsolationForest(
+    rng = np.random.default_rng(42)
+    scores_members = []
+    labels_members = []
+
+    n_rows = len(X_scaled)
+    sample_size = max(20, int(n_rows * subsample_frac))
+
+    for m in range(n_members):
+        member = IsolationForest(
+            n_estimators=150,
+            contamination=contamination,
+            random_state=100 + m,
+        )
+        idx = rng.choice(n_rows, size=min(sample_size, n_rows), replace=False)
+        member.fit(X_scaled[idx])
+
+        member_score = -member.decision_function(X_scaled)
+        member_anom = (member.predict(X_scaled) == -1).astype(float)
+
+        scores_members.append(member_score)
+        labels_members.append(member_anom)
+
+    scores_arr = np.vstack(scores_members)
+    labels_arr = np.vstack(labels_members)
+
+    out = df.copy()
+    out["anomaly_score"] = scores_arr.mean(axis=0)
+    out["uncertainty_std"] = scores_arr.std(axis=0)
+    out["consensus_ratio"] = labels_arr.mean(axis=0)
+    out["anomaly_label"] = np.where(out["consensus_ratio"] >= 0.5, -1, 1)
+    out["priority_score"] = (
+        out["anomaly_score"] * out["consensus_ratio"]
+    ) / (out["uncertainty_std"] + 1e-3)
+
+    ref_model = IsolationForest(
         n_estimators=200,
         contamination=contamination,
         random_state=42,
-    )
-    df = df.copy()
-    df["anomaly_label"] = model.fit_predict(X_scaled)
-    df["anomaly_score"] = -model.decision_function(X_scaled)
+    ).fit(X_scaled)
 
     if HAS_SHAP:
-        sample_n = min(len(X_scaled), 800)
-        rng = np.random.default_rng(42)
-        idx = rng.choice(len(X_scaled), size=sample_n, replace=False)
-        explainer = shap.TreeExplainer(model)
-        shap_vals = explainer.shap_values(X_scaled[idx])
+        sample_n = min(len(X_scaled), 600)
+        s_idx = rng.choice(len(X_scaled), size=sample_n, replace=False)
+        explainer = shap.TreeExplainer(ref_model)
+        shap_vals = explainer.shap_values(X_scaled[s_idx])
         importance = dict(
             zip(FEATURE_COLS, np.round(np.abs(shap_vals).mean(axis=0), 4))
         )
     else:
-        # Fallback تقريبي في حال تعذر تحميل shap
-        normal_mask = df["anomaly_label"].values == 1
-        mean_diff = np.abs(
-            X_scaled[~normal_mask].mean(axis=0) - X_scaled[normal_mask].mean(axis=0)
-        )
+        anom_mask = out["anomaly_label"].values == -1
+        if anom_mask.any() and (~anom_mask).any():
+            mean_diff = np.abs(
+                X_scaled[anom_mask].mean(axis=0) - X_scaled[~anom_mask].mean(axis=0)
+            )
+        else:
+            mean_diff = np.zeros(len(FEATURE_COLS))
         importance = dict(zip(FEATURE_COLS, np.round(mean_diff, 4)))
 
-    return df, importance
+    return out, importance
 
 
 with st.sidebar:
@@ -201,87 +241,13 @@ with st.sidebar:
         n_samples = st.slider("Samples", 150, 400, 300, step=50)
         f0 = st.slider("Wavelet frequency (Hz)", 15.0, 50.0, 28.0, step=1.0)
 
-    st.header("2. Model Settings")
+    st.header("2. Model & Uncertainty Settings")
     window_size = st.slider("Window size", 7, 31, 15, step=2)
     contamination = st.slider("Anomaly ratio", 0.01, 0.15, 0.05, step=0.01)
+    n_members = st.slider("Ensemble members", 4, 20, 8, step=2)
+    subsample_frac = st.slider("Bootstrap subsample", 0.6, 1.0, 0.85, step=0.05)
     run_btn = st.button("Run Analysis", type="primary", use_container_width=True)
 
 if run_btn:
     try:
-        if source_mode == "Synthetic Demo":
-            data = generate_synthetic_seismic(
-                n_traces=n_traces,
-                n_samples=n_samples,
-                f0=f0,
-            )
-            segy_bytes = build_synthetic_segy_bytes(data)
-            if segy_bytes:
-                st.download_button(
-                    "Download Synthetic SEG-Y",
-                    data=BytesIO(segy_bytes),
-                    file_name="synthetic_survey.sgy",
-                    mime="application/octet-stream",
-                )
-        else:
-            if uploaded is None:
-                st.warning("Upload a .sgy or .segy file first.")
-                st.stop()
-            suffix = Path(uploaded.name).suffix or ".sgy"
-            data = load_segy_bytes(uploaded.getvalue(), suffix=suffix)
-
-        df = extract_features(data, window_size=window_size)
-        df, importance = detect_and_explain(df, contamination=contamination)
-    except Exception as exc:
-        st.error(f"Analysis failed: {exc}")
-        st.stop()
-
-    anomalies = df[df["anomaly_label"] == -1]
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Grid Shape", f"{data.shape[0]} x {data.shape[1]}")
-    c2.metric("Windows", f"{len(df):,}")
-    c3.metric("Anomalies", f"{len(anomalies):,}")
-
-    col_l, col_r = st.columns([2, 1])
-    with col_l:
-        fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
-        lim = max(float(np.std(data) * 2), 1e-6)
-        axes[0].imshow(data, cmap="seismic", aspect="auto", vmin=-lim, vmax=lim)
-        axes[0].set_title("Raw Seismic Section")
-        axes[0].set_xlabel("Trace Index")
-        axes[0].set_ylabel("Sample Index")
-
-        axes[1].imshow(data, cmap="gray", aspect="auto", alpha=0.85)
-        sc = axes[1].scatter(
-            anomalies["trace_idx"],
-            anomalies["sample_idx"],
-            c=anomalies["anomaly_score"],
-            cmap="hot",
-            s=14,
-            alpha=0.9,
-        )
-        axes[1].set_title("Isolation Forest Anomalies")
-        axes[1].set_xlabel("Trace Index")
-        plt.colorbar(sc, ax=axes[1], label="Anomaly Score")
-        plt.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-    with col_r:
-        sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
-        fig_s, ax = plt.subplots(figsize=(5, 4.5))
-        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()))
-        ax.set_xlabel("SHAP / Attribution Weight")
-        ax.set_title("Feature Importance")
-        plt.tight_layout()
-        st.pyplot(fig_s)
-        plt.close(fig_s)
-
-    st.download_button(
-        "Download Anomalies (CSV)",
-        data=anomalies.to_csv(index=False).encode("utf-8"),
-        file_name="detected_seismic_anomalies.csv",
-        mime="text/csv",
-    )
-else:
-    st.info("Configure parameters in the sidebar and click **Run Analysis**.")
+        if
