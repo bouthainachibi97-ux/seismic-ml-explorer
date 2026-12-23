@@ -1,90 +1,252 @@
+from io import BytesIO
 from pathlib import Path
 import tempfile
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+from scipy.signal import hilbert
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
 import streamlit as st
 
-from src.features import load_segy_and_extract_features
-from src.generate_synthetic_segy import generate_synthetic_segy
-from src.model import detect_and_explain_anomalies
+try:
+    import segyio
+
+    HAS_SEGYIO = True
+except ImportError:
+    HAS_SEGYIO = False
+
+try:
+    import shap
+
+    HAS_SHAP = True
+except ImportError:
+    HAS_SHAP = False
+
+FEATURE_COLS = [
+    "amplitude_abs",
+    "envelope",
+    "rms_energy",
+    "variance",
+    "zero_crossings",
+]
 
 st.set_page_config(
-    page_title="Seismic Anomaly Explorer (ML + SHAP)",
+    page_title="Seismic Anomaly Explorer (Single-File)",
     layout="wide",
 )
 
 st.title("Seismic Anomaly Detection & Explainable ML")
-st.caption("Automated feature extraction, Isolation Forest anomaly detection, and SHAP interpretability for SEG-Y data.")
+st.caption("Standalone app.py: synthetic/SEG-Y input, Isolation Forest, and SHAP.")
+
+
+def ricker_wavelet(f0: float, dt: float, length: float = 0.128) -> np.ndarray:
+    t = np.arange(-length / 2, length / 2, dt)
+    pi2 = np.pi**2
+    return (1.0 - 2.0 * pi2 * (f0**2) * (t**2)) * np.exp(-pi2 * (f0**2) * (t**2))
+
+
+def generate_synthetic_seismic(
+    n_traces: int = 120,
+    n_samples: int = 300,
+    dt: float = 0.002,
+    f0: float = 28.0,
+    seed: int = 42,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    wavelet = ricker_wavelet(f0=f0, dt=dt)
+
+    reflectivity = np.zeros((n_samples, n_traces), dtype=np.float32)
+    for depth, amp in zip([55, 115, 185, 240], [0.65, -0.8, 0.9, -0.55]):
+        reflectivity[depth, :] = amp
+
+    trace_grid, sample_grid = np.meshgrid(
+        np.arange(n_traces), np.arange(n_samples)
+    )
+    anomaly_mask = np.exp(
+        -(
+            ((trace_grid - int(n_traces * 0.56)) ** 2) / (2 * 7.5**2)
+            + ((sample_grid - int(n_samples * 0.52)) ** 2) / (2 * 11.0**2)
+        )
+    )
+    reflectivity += (2.4 * anomaly_mask).astype(np.float32)
+
+    seismic = np.apply_along_axis(
+        lambda col: np.convolve(col, wavelet, mode="same"),
+        axis=0,
+        arr=reflectivity,
+    )
+    noise = rng.normal(0.0, 0.14, size=seismic.shape).astype(np.float32)
+    return seismic + noise
+
+
+def build_synthetic_segy_bytes(seismic: np.ndarray, dt: float = 0.002) -> bytes | None:
+    if not HAS_SEGYIO:
+        return None
+    n_samples, n_traces = seismic.shape
+    spec = segyio.spec()
+    spec.ilines = np.arange(1, n_traces + 1, dtype=np.int32)
+    spec.xlines = np.arange(1, n_traces + 1, dtype=np.int32)
+    spec.samples = (np.arange(n_samples, dtype=np.float32) * dt * 1000.0)
+    spec.format = 5  # IEEE float
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".sgy") as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        with segyio.create(str(tmp_path), spec) as f:
+            for i in range(n_traces):
+                f.trace[i] = seismic[:, i].astype(np.float32)
+                f.header[i] = {
+                    segyio.TraceField.TRACE_SEQUENCE_LINE: i + 1,
+                    segyio.TraceField.CDP: i + 1,
+                    segyio.TraceField.TRACE_SAMPLE_COUNT: n_samples,
+                    segyio.TraceField.TRACE_SAMPLE_INTERVAL: int(dt * 1_000_000),
+                }
+        return tmp_path.read_bytes()
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def load_segy_bytes(file_bytes: bytes, suffix: str = ".sgy") -> np.ndarray:
+    if not HAS_SEGYIO:
+        raise RuntimeError("segyio is not installed in this environment.")
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix or ".sgy") as tmp:
+        tmp.write(file_bytes)
+        tmp_path = Path(tmp.name)
+
+    try:
+        with segyio.open(str(tmp_path), "r", ignore_geometry=True) as f:
+            data = segyio.tools.collect(f.trace[:]).T.astype(np.float32)
+        return data
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
+def extract_features(data: np.ndarray, window_size: int = 15, step: int = 5) -> pd.DataFrame:
+    n_samples, n_traces = data.shape
+    envelope = np.abs(hilbert(data, axis=0))
+    half_w = window_size // 2
+
+    rows = []
+    for t in range(n_traces):
+        trace = data[:, t]
+        env = envelope[:, t]
+        for s in range(half_w, max(half_w + 1, n_samples - half_w), step):
+            win = trace[s - half_w : s + half_w]
+            if len(win) < 2:
+                continue
+            rows.append(
+                {
+                    "trace_idx": t,
+                    "sample_idx": s,
+                    "amplitude_abs": float(np.abs(trace[s])),
+                    "envelope": float(env[s]),
+                    "rms_energy": float(np.sqrt(np.mean(win**2))),
+                    "variance": float(np.var(win)),
+                    "zero_crossings": float(np.sum(np.diff(np.sign(win)) != 0) / len(win)),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def detect_and_explain(df: pd.DataFrame, contamination: float = 0.05):
+    X = df[FEATURE_COLS].values
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    model = IsolationForest(
+        n_estimators=200,
+        contamination=contamination,
+        random_state=42,
+    )
+    df = df.copy()
+    df["anomaly_label"] = model.fit_predict(X_scaled)
+    df["anomaly_score"] = -model.decision_function(X_scaled)
+
+    if HAS_SHAP:
+        sample_n = min(len(X_scaled), 800)
+        rng = np.random.default_rng(42)
+        idx = rng.choice(len(X_scaled), size=sample_n, replace=False)
+        explainer = shap.TreeExplainer(model)
+        shap_vals = explainer.shap_values(X_scaled[idx])
+        importance = dict(
+            zip(FEATURE_COLS, np.round(np.abs(shap_vals).mean(axis=0), 4))
+        )
+    else:
+        # Fallback تقريبي في حال تعذر تحميل shap
+        normal_mask = df["anomaly_label"].values == 1
+        mean_diff = np.abs(
+            X_scaled[~normal_mask].mean(axis=0) - X_scaled[normal_mask].mean(axis=0)
+        )
+        importance = dict(zip(FEATURE_COLS, np.round(mean_diff, 4)))
+
+    return df, importance
+
 
 with st.sidebar:
     st.header("1. Data Source")
-    data_source = st.radio(
-        "Choose input:",
-        ["Synthetic SEG-Y Demo", "Upload SEG-Y File (.sgy / .segy)"],
+    source_mode = st.radio(
+        "Input type",
+        ["Synthetic Demo", "Upload SEG-Y (.sgy / .segy)"],
     )
-
-    uploaded_file = None
-    if data_source == "Upload SEG-Y File (.sgy / .segy)":
-        uploaded_file = st.file_uploader("Upload SEG-Y", type=["sgy", "segy"])
+    uploaded = None
+    if source_mode == "Upload SEG-Y (.sgy / .segy)":
+        uploaded = st.file_uploader("Upload SEG-Y", type=["sgy", "segy"])
     else:
-        n_traces = st.slider("Number of traces", 60, 200, 120, step=20)
-        n_samples = st.slider("Number of samples", 150, 400, 300, step=50)
-        f0 = st.slider("Ricker wavelet frequency (Hz)", 15.0, 50.0, 28.0, step=1.0)
+        n_traces = st.slider("Traces", 60, 200, 120, step=20)
+        n_samples = st.slider("Samples", 150, 400, 300, step=50)
+        f0 = st.slider("Wavelet frequency (Hz)", 15.0, 50.0, 28.0, step=1.0)
 
-    st.header("2. Model Parameters")
-    window_size = st.slider("Feature window size", 7, 31, 15, step=2)
-    contamination = st.slider("Expected anomaly ratio", 0.01, 0.15, 0.05, step=0.01)
-
+    st.header("2. Model Settings")
+    window_size = st.slider("Window size", 7, 31, 15, step=2)
+    contamination = st.slider("Anomaly ratio", 0.01, 0.15, 0.05, step=0.01)
     run_btn = st.button("Run Analysis", type="primary", use_container_width=True)
 
 if run_btn:
-    with st.spinner("Loading seismic data and running Isolation Forest + SHAP..."):
-        segy_path = None
-        temp_file_path = None
-
-        if data_source == "Synthetic SEG-Y Demo":
-            segy_path = "data/synthetic_survey.sgy"
-            generate_synthetic_segy(
-                output_path=segy_path,
+    try:
+        if source_mode == "Synthetic Demo":
+            data = generate_synthetic_seismic(
                 n_traces=n_traces,
                 n_samples=n_samples,
                 f0=f0,
             )
+            segy_bytes = build_synthetic_segy_bytes(data)
+            if segy_bytes:
+                st.download_button(
+                    "Download Synthetic SEG-Y",
+                    data=BytesIO(segy_bytes),
+                    file_name="synthetic_survey.sgy",
+                    mime="application/octet-stream",
+                )
         else:
-            if uploaded_file is None:
-                st.warning("Please upload a .sgy or .segy file first.")
+            if uploaded is None:
+                st.warning("Upload a .sgy or .segy file first.")
                 st.stop()
-            suffix = Path(uploaded_file.name).suffix
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(uploaded_file.getbuffer())
-                temp_file_path = tmp.name
-                segy_path = temp_file_path
+            suffix = Path(uploaded.name).suffix or ".sgy"
+            data = load_segy_bytes(uploaded.getvalue(), suffix=suffix)
 
-        try:
-            data, df = load_segy_and_extract_features(segy_path, window_size=window_size)
-            df, model, importance, shap_values = detect_and_explain_anomalies(
-                df, contamination=contamination
-            )
-        finally:
-            if temp_file_path and Path(temp_file_path).exists():
-                Path(temp_file_path).unlink()
+        df = extract_features(data, window_size=window_size)
+        df, importance = detect_and_explain(df, contamination=contamination)
+    except Exception as exc:
+        st.error(f"Analysis failed: {exc}")
+        st.stop()
 
     anomalies = df[df["anomaly_label"] == -1]
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Seismic Grid Shape", f"{data.shape[0]} x {data.shape[1]}")
-    c2.metric("Extracted Windows", f"{len(df):,}")
-    c3.metric("Detected Anomalies", f"{len(anomalies):,}")
+    c1.metric("Grid Shape", f"{data.shape[0]} x {data.shape[1]}")
+    c2.metric("Windows", f"{len(df):,}")
+    c3.metric("Anomalies", f"{len(anomalies):,}")
 
-    col_left, col_right = st.columns([2, 1])
-
-    with col_left:
-        st.subheader("Seismic Section & Detected Anomalies")
+    col_l, col_r = st.columns([2, 1])
+    with col_l:
         fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
-
-        vmin, vmax = -data.std() * 2, data.std() * 2
-        axes[0].imshow(data, cmap="seismic", aspect="auto", vmin=vmin, vmax=vmax)
+        lim = max(float(np.std(data) * 2), 1e-6)
+        axes[0].imshow(data, cmap="seismic", aspect="auto", vmin=-lim, vmax=lim)
         axes[0].set_title("Raw Seismic Section")
         axes[0].set_xlabel("Trace Index")
         axes[0].set_ylabel("Sample Index")
@@ -101,31 +263,25 @@ if run_btn:
         axes[1].set_title("Isolation Forest Anomalies")
         axes[1].set_xlabel("Trace Index")
         plt.colorbar(sc, ax=axes[1], label="Anomaly Score")
-
         plt.tight_layout()
         st.pyplot(fig)
         plt.close(fig)
 
-    with col_right:
-        st.subheader("SHAP Feature Importance")
+    with col_r:
         sorted_imp = dict(sorted(importance.items(), key=lambda item: item[1]))
-        fig_shap, ax = plt.subplots(figsize=(5, 4.5))
-        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()), color="#1f77b4")
-        ax.set_xlabel("Mean |SHAP value|")
-        ax.set_title("Drivers of Anomaly Score")
+        fig_s, ax = plt.subplots(figsize=(5, 4.5))
+        ax.barh(list(sorted_imp.keys()), list(sorted_imp.values()))
+        ax.set_xlabel("SHAP / Attribution Weight")
+        ax.set_title("Feature Importance")
         plt.tight_layout()
-        st.pyplot(fig_shap)
-        plt.close(fig_shap)
+        st.pyplot(fig_s)
+        plt.close(fig_s)
 
-    with st.expander("View & Download Top Anomaly Points"):
-        top_anomalies = anomalies.sort_values("anomaly_score", ascending=False).head(50)
-        st.dataframe(top_anomalies, use_container_width=True)
-        csv_data = anomalies.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="Download All Anomalies (CSV)",
-            data=csv_data,
-            file_name="detected_seismic_anomalies.csv",
-            mime="text/csv",
-        )
+    st.download_button(
+        "Download Anomalies (CSV)",
+        data=anomalies.to_csv(index=False).encode("utf-8"),
+        file_name="detected_seismic_anomalies.csv",
+        mime="text/csv",
+    )
 else:
-    st.info("Adjust parameters in the sidebar and click **Run Analysis** to generate the demo.")
+    st.info("Configure parameters in the sidebar and click **Run Analysis**.")
